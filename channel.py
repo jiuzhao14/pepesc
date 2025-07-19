@@ -181,6 +181,11 @@ class Channel :
         
         return
 
+    def getSendQueueSize(self):
+        """ Get the size of the send queue
+        """
+        return self.sendq.size()
+    
 def OpenTcpListenChannel(chans, tcpListener) :
     global tcpListenerFd, tcpListenChid
     chid = FindOneFreeChannel(chans)
@@ -270,7 +275,7 @@ def FindOneFreeChannel(chans):
         i += 1
     return i
 
-def PollChannels(chans, tcpAvailableBw, bufferRemain, udpPollEvents) :
+def PollChannels(chans, tcpAvailableBw, bufferRemain, udpPollEvents, control_factor) :
     """ Poll channels in the list, return readable TCP channel ids and reports
     """
     global poller 
@@ -278,9 +283,14 @@ def PollChannels(chans, tcpAvailableBw, bufferRemain, udpPollEvents) :
     # function's return variables, including readable TCP channel ids and reports
     readableTcpChannelIds = []
     pollReports = []
+    totalSendQueuePackets = 0
+
     
     for i in list(chans) :
         ch = chans[i]
+
+        # Caculate the total number of packets in all send queues
+        totalSendQueuePackets += ch.getSendQueueSize()
 
         if i == tcpListenChid and ch.eventmask == CH_ERROR :
             print("TCP Listen channel error! Close it!")
@@ -326,7 +336,7 @@ def PollChannels(chans, tcpAvailableBw, bufferRemain, udpPollEvents) :
     #     the maximum allowable length of the socket to receive data at one time,
     #     divided by the estimated available bandwidth of the current link(unit: bps), 
     #     multiplied by the current number of channels.
-    doRecvInterval = MsgDataMaxLength * 8 / tcpAvailableBw * readableTcpChannelNumber / 1.2
+    doRecvInterval = MsgDataMaxLength * 8 / tcpAvailableBw * readableTcpChannelNumber / 1.2 * control_factor
     currentTime = time.time()
 
     if channelLogFlag == True and len(chans) != 0 :
@@ -385,7 +395,7 @@ def PollChannels(chans, tcpAvailableBw, bufferRemain, udpPollEvents) :
 
     poller.unregister(udpSocketFd)
 
-    return (readableTcpChannelIds, pollReports)
+    return (readableTcpChannelIds, pollReports, totalSendQueuePackets)
 
 
 

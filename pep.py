@@ -275,6 +275,11 @@ class pepApp :
         self.m_firstProbeArriveTime = 0
         self.m_lastProbeArrivedId   = -1
 
+        # remote pep decoder threshold initialization
+        self.B_threshold = 20000
+        self.m_total_readysend_data = 0
+        self.b_threshold_diff = 20000
+        self.control_factor = 1
 
     def SetAttribute(self, args) :
         self.m_selfAddress   = (args.selfIp, args.selfPort)
@@ -414,10 +419,19 @@ class pepApp :
             self.m_pacingRate = self.m_constBw * ScPacketSize if self.m_constBw \
                                 else self.m_estBwMax * ScPacketSize * PacingGain
     
+    def update_control_factor(self) :
+        """ Update the control factor based on the difference between the local threshold and the remote threshold."""
+        diff_ratio = self.b_threshold_diff / self.B_threshold
+        if diff_ratio < 0.2 :
+            scale = (0.20 * self.B_threshold - self.b_threshold_diff) / (0.20 * self.B_threshold)
+            self.control_factor = 2 + scale * 100
+        else :
+            self.control_factor = 1 + (self.B_threshold - self.b_threshold_diff) / self.B_threshold
 
     def SendDataAck(self) :
+        self.b_threshold_diff = max(0, self.B_threshold - self.m_total_readysend_data)
         inorderAck = InorderACK(self.m_inorderAckId, self.m_dec.contents.inorder, self.m_latestRecvSourceNum, self.m_latestRecvRepairNum,
-                                self.m_latestRecvPktType, self.m_lastRecvSourceId, self.m_lastRecvRepairId)
+                                self.m_latestRecvPktType, self.m_lastRecvSourceId, self.m_lastRecvRepairId, self.b_threshold_diff)
         rpkt = PepPacket(PepHeader(PepPacketType['SC_DATA_ACK']), inorderAck.packed())
         
         self.m_udpSocket.sendto(rpkt.packed(), self.m_peerAddress)
@@ -434,7 +448,7 @@ class pepApp :
         inorder, nsource, nrepair = self.m_inorderAck.inorder, self.m_inorderAck.nsource, self.m_inorderAck.nrepair
         latestRecvPktType, latestRecvSourceId, latestRecvRepairId = self.m_inorderAck.latestRecvPktType, self.m_inorderAck.latestRecvSourceId, self.m_inorderAck.latestRecvRepairId
         latestRecvPktId = latestRecvSourceId if latestRecvPktType == PacketInfoType['SOURCE_PACKET'] else latestRecvRepairId
-
+        self.b_threshold_diff = self.m_inorderAck.b_threshold_diff
         log = "[RecvDataAck] current inorder: %d [nsource, nrepair] = [ %d , %d ] ACKed inorder: %d [nsource, nrepair] = [ %d , %d ]" % (self.m_lastAckedInorderId,  
                                                                                                                                          self.m_lastAckedSourceNum, 
                                                                                                                                          self.m_lastAckedRepairNum, 
@@ -1192,7 +1206,9 @@ class pepApp :
                 pepescAvailableBw = self.m_constBw if self.m_constBw else self.m_estBwMax # pkts/sec. 
                 tcpAvailableBwMax = (1-self.m_lossRate-ExtraRepairRate) * pepescAvailableBw * MsgDataMaxLength * 8 if pepescAvailableBw != 0 else 5 * 1024 * 1024 # bps
                 bufferRemain = MaxBufferQueueLength - (self.m_currentMaxSourceId - self.m_lastSentSourceId)
-                (readableTcpChannelIds, pollReports) = PollChannels(self.m_channels, tcpAvailableBwMax, bufferRemain, udpPollEvents)
+                (readableTcpChannelIds, pollReports, total_SendQueuePackets) = PollChannels(self.m_channels, tcpAvailableBwMax, bufferRemain, udpPollEvents, self.control_factor)
+                self.m_total_readysend_data = total_SendQueuePackets
+                self.update_control_factor()
 
                 # tcpListener catch tcp connection
                 if self.m_channels[self.m_tcpListenChid].eventmask & CH_READ :

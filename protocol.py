@@ -250,8 +250,9 @@ class InorderACK :
         - type of the latest received packet;
         - id of the latest received SOURCE packet;
         - id of the latest received REPAIR packet.
+        - local_threshold -total_SendQueue_Packets
     """
-    def __init__(self, ackId=0, inorder=-1, sourceNum=0, repairNum=0, latestRecvPktType=-1, latestRecvSourceId=-1, latestRecvRepairId=-1) :
+    def __init__(self, ackId=0, inorder=-1, sourceNum=0, repairNum=0, latestRecvPktType=-1, latestRecvSourceId=-1, latestRecvRepairId=-1, b_threshold_diff=0) :
         self.ackId    = ackId
         self.inorder  = inorder
         self.nsource  = sourceNum
@@ -259,12 +260,13 @@ class InorderACK :
         self.latestRecvPktType  = latestRecvPktType
         self.latestRecvSourceId = latestRecvSourceId
         self.latestRecvRepairId = latestRecvRepairId
+        self.b_threshold_diff = b_threshold_diff
             
     def packed(self) :
-        return struct.pack('i'*7, self.ackId, self.inorder, self.nsource, self.nrepair, self.latestRecvPktType, self.latestRecvSourceId, self.latestRecvRepairId)
+        return struct.pack('i'*8, self.ackId, self.inorder, self.nsource, self.nrepair, self.latestRecvPktType, self.latestRecvSourceId, self.latestRecvRepairId, self.b_threshold_diff)
         
     def parse(self, data) :
-        hdr = struct.unpack('i'*7, data)
+        hdr = struct.unpack('i'*8, data)
         self.ackId    = hdr[0]
         self.inorder  = hdr[1]
         self.nsource  = hdr[2]
@@ -272,9 +274,10 @@ class InorderACK :
         self.latestRecvPktType  = hdr[4]
         self.latestRecvSourceId = hdr[5]
         self.latestRecvRepairId = hdr[6]
+        self.b_threshold_diff   = hdr[7]
 
     def getPackedSize(self) :
-        return len(struct.pack('i'*7, 1, 1, 1, 1, 1, 1, 1))
+        return len(struct.pack('i'*8, 1, 1, 1, 1, 1, 1, 1, 1))
         
     def __str__(self) :
         infoStr =  'ACK id: %d'     % (self.ackId) 
@@ -287,6 +290,7 @@ class InorderACK :
             infoStr += ' latestRecvPktType: REPAIR'
         infoStr += ' latestRecvSourceId: %d' % (self.latestRecvSourceId)
         infoStr += ' latestRecvRepairId: %d' % (self.latestRecvRepairId)
+        infoStr += ' b_threshold_diff: %d' % (self.b_threshold_diff)
 
         return infoStr
 
