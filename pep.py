@@ -20,6 +20,140 @@ from protocol    import *
 
 import cProfile
 
+# Flow ID
+FLOW_STATE_INIT = 0 # Initial state
+FLOW_STATE_ESTABLISHED = 1 # Established state
+FLOW_STATE_CLOSING = 2 # Closing state
+FLOW_STATE_CLOSED = 3 # Closed state
+
+# FLow ID Message Type
+PepPacketType.update({
+    'FLOW_SETUP' : 20, # Flow setup message
+    'FLOW_SETUP_ACK' : 21, # Flow setup acknowledgment message
+    'FLOW_TEAR_DOWN' : 22, # Flow tear down message
+})
+
+class FlowEntry :
+    def __init__(self, flow_id, src_addr, dst_addr, state=FLOW_STATE_INIT, last_active=None) :
+        """ FlowEntry is used to record the information of a flow.
+            It contains the following members:
+                - flow_id: flow id, int type
+                - src_addr: source address of the flow, tuple type, (ip, port)
+                - dst_addr: destination address of the flow, tuple type, (ip, port)
+                - state: state of the flow, int type
+                - last_active: last active time of the flow, float type
+        """
+        self.flow_id = flow_id           # int type
+        self.src_addr = src_addr         # tuple type, (ip, port)
+        self.dst_addr = dst_addr         # tuple type, (ip, port)
+        self.state = state               # int type
+        self.last_active = last_active or time.time() # float type, last active time of the flow
+
+    def update_activity(self) :
+        """ Update the last active time of the flow. """
+        self.last_active = time.time()
+
+class FlowManager :
+    def __init__(self, max_flows=10000, flow_timeout=300) :
+        """ FlowManager is used to manage the flows.
+            It contains the following members:
+                - max_flows: maximum number of flows, int type
+                - flow_timeout: flow timeout, float type
+                - flows: dictionary to store the flows, format: {flow_id : FlowEntry}
+        """
+        self.max_flows = max_flows
+        self.flow_timeout = flow_timeout
+        self.next_flow_id = 1
+        self.flows_by_id = {}  # format: {flow_id : FlowEntry}
+        self.flows_by_conn = {}  # format: {(src_ip, src_port, dst_ip, dst_port) : flow_id}
+
+    def allocate_flow_id(self, src_addr, dst_addr) :
+        """ Allocate a new flow id for the given source and destination addresses.
+            If the maximum number of flows is reached, it will remove the oldest flow.
+        """
+        conn_key = (src_addr[0], src_addr[1], dst_addr[0], dst_addr[1])
+        if conn_key in self.flows_by_conn :
+            flow_id = self.flows_by_conn[conn_key]
+            if self.flows_by_id[flow_id].state == FLOW_STATE_CLOSED :
+                # Reuse the flow id if the flow is closed
+                flow_entry = self.flows_by_id[flow_id]
+                flow_entry.state = FLOW_STATE_INIT
+                flow_entry.update_activity()
+                return flow_id
+            return self.flows_by_conn[conn_key] # Return existing flow id if it is not closed
+        
+        if len(self.flows_by_id) >= self.max_flows :
+            self.cleanup_expired_flows()
+            if len(self.flows_by_id) >= self.max_flows :
+                return None  # Still exceeds the maximum number of flows after cleanup
+            
+        flow_id = self.next_flow_id
+        self.next_flow_id += 1
+        flow_entry = FlowEntry(flow_id, src_addr, dst_addr)
+
+        self.flows_by_id[flow_id] = flow_entry
+        self.flows_by_conn[conn_key] = flow_id
+        return flow_id
+    
+    def get_flow_by_id(self, flow_id) :
+        """ Get the flow entry by flow id. """
+        flow_entry = self.flows_by_id.get(flow_id)
+        if flow_entry:
+            flow_entry.update_activity()
+        return flow_entry
+    
+    def get_flow_by_conn(self, src_addr, dst_addr) :
+        """ Get the flow entry by source and destination addresses. """
+        conn_key = (src_addr[0], src_addr[1], dst_addr[0], dst_addr[1])
+        flow_id = self.flows_by_conn.get(conn_key)
+        if flow_id:
+            self.flows_by_id[flow_id].update_activity()
+        return flow_id
+    
+    def update_flow_state(self, flow_id, state) :
+        """ Update the state of the flow. """
+        if flow_id in self.flows_by_id :
+            self.flows_by_id[flow_id].state = state
+            self.flows_by_id[flow_id].update_activity()
+            return True 
+        return False
+    
+    def cleanup_expired_flows(self) :
+        """ Cleanup expired flows based on the flow timeout. """
+        current_time = time.time()
+        expired_flows = []
+
+        for flow_id, flow_entry in self.flows_by_id.items() :
+            if current_time - flow_entry.last_active > self.flow_timeout :
+                expired_flows.append(flow_id)
+                conn_key = (flow_entry.src_addr[0], flow_entry.src_addr[1],
+                            flow_entry.dst_addr[0], flow_entry.dst_addr[1])
+                del self.flows_by_conn[conn_key]
+
+        for flow_id in expired_flows :
+            del self.flows_by_id[flow_id]
+            logging.debug(f"Flow {flow_id} has expired and been removed.")
+
+    def tear_down_flow(self, flow_id) :
+        """ Tear down the flow by flow id. """
+        if flow_id in self.flows_by_id :
+            self.flows_by_id[flow_id].state = FLOW_STATE_CLOSING
+            self.flows_by_id[flow_id].update_activity()
+            return True
+        return False
+    
+    def remove_flow(self, flow_id) :
+        """ Remove the flow by flow id. """
+        if flow_id in self.flows_by_id :
+            conn_key = (self.flows_by_id[flow_id].src_addr[0], self.flows_by_id[flow_id].src_addr[1],
+                        self.flows_by_id[flow_id].dst_addr[0], self.flows_by_id[flow_id].dst_addr[1])
+            del self.flows_by_conn[conn_key]
+            del self.flows_by_id[flow_id]
+            return True
+        return False
+
+
+
 class InfoQueue :
     """ The information queue for sent packets, 
         divided into two queues: source queue and repair queue.
@@ -281,31 +415,148 @@ class pepApp :
         self.b_threshold_diff = 20000
         self.control_factor = 1
 
+        # flow manager
+        self.m_flowManager = FlowManager()
+        self.useFlowId = True
+
     def SetAttribute(self, args) :
         self.m_selfAddress   = (args.selfIp, args.selfPort)
         self.m_peerAddress   = (args.peerIp, args.peerPort)
         # self.m_cp.pktsize    = packetSize
+        self.m_ipv6 = args.ipv6
+        bind_addr = '::' if args.ipv6 else '0.0.0.0'
         self.m_detailFlag    = args.detail
         self.m_activeProbeBw = not args.deactivateProbeBw#False if args.maxBw else not args.deactivateProbeBw
         self.m_maxAllowedBw  = float(args.maxBw[0:-4]) / PacingGain * 1024 * 1024 / (ScPacketSize * 8) if args.maxBw else None
         self.m_constBw       = float(args.ConstBw[0:-4]) * 1024 * 1024 / (ScPacketSize * 8) if args.ConstBw else None
         self.m_useJersyFlag  = False if args.bwEstMethod == "BBR" else True
         
-        self.m_tcpListener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.m_tcpListener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.m_tcpListener.setsockopt(socket.SOL_IP, socket.IP_TRANSPARENT, 1)
-        self.m_tcpListener.bind(("0.0.0.0", self.m_selfAddress[1]))
+        if self.m_ipv6:
+            self.m_tcpListener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            self.m_tcpListener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.m_tcpListener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        else:    
+            self.m_tcpListener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.m_tcpListener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.m_tcpListener.setsockopt(socket.SOL_IP, socket.IP_TRANSPARENT, 1)
+        self.m_tcpListener.bind((bind_addr, self.m_selfAddress[1]))
         self.m_tcpListener.listen(128)
 
-        self.m_udpSocket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if self.m_ipv6:
+            self.m_udpSocket = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        else:
+            self.m_udpSocket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.m_udpSocket.bind((self.m_selfAddress[0], self.m_selfAddress[1]))
 
         self.m_tcpListenChid = OpenTcpListenChannel(self.m_channels, self.m_tcpListener)
         self.m_udpChid = OpenUdpChannel(self.m_channels, self.m_udpSocket)
 
+        self.m_useFlowId = not args.disableFlowId if hasattr(args, 'disableFlowId') else True
         return 
     
+    def setup_flow(self, src_addr, dst_addr) :
+        flow_id = self.m_flowManager.get_flow_by_conn(src_addr, dst_addr)
+        if flow_id:
+            flow_entry = self.m_flowManager.get_flow_by_id(flow_id)
+            if flow_entry and flow_entry.state == FLOW_STATE_ESTABLISHED:
+                return flow_id
+            elif flow_entry and flow_entry.state == FLOW_STATE_INIT:
+                return flow_id
+            
+        flow_id = self.m_flowManager.allocate_flow_id(src_addr, dst_addr)
+        if not flow_id:
+            logging.error("Failed to allocate flow id, maximum number of flows reached.")
+            return None
+        
+        flow_setup_msg = FlowSetupMsg(src_addr, dst_addr)
+        pkt = PepPacket(PepHeader(PepPacketType['FLOW_SETUP']), flow_setup_msg.packed())
+
+        self.m_udpSocket.sendto(pkt.packed(), self.m_peerAddress)
+        return flow_id
     
+    def handle_flow_setup(self, pkt) :
+        flow_setup_msg = FlowSetupMsg()
+        if not flow_setup_msg.parse(pkt.body) :
+            logging.error("Failed to parse FLOW_SETUP message.")
+            return
+        src_addr = flow_setup_msg.src_addr
+        dst_addr = flow_setup_msg.dst_addr
+
+        flow_id = self.m_flowManager.allocate_flow_id(src_addr, dst_addr)
+        if not flow_id:
+            logging.error("Failed to allocate flow id, maximum number of flows reached.")
+            return
+        
+        self.m_flowManager.update_flow_state(flow_id, FLOW_STATE_ESTABLISHED)
+        flow_setup_ack = FlowSetupMsg(src_addr, dst_addr, flow_id)
+        ack_pkt = PepPacket(PepHeader(PepPacketType['FLOW_SETUP_ACK']), flow_setup_ack.packed())
+        self.m_udpSocket.sendto(ack_pkt.packed(), self.m_peerAddress)
+
+        if self.m_detailFlag :
+            print(f"[{time.strftime('%Y-%m-%d %X', time.localtime())}][{self.m_selfAddress[0]}:{self.m_selfAddress[1]}] Flow setup: flow_id={flow_id}, src_addr={src_addr}, dst_addr={dst_addr}.")
+    
+    def handle_flow_setup_ack(self, pkt) :  
+        flow_setup_ack = FlowSetupMsg()
+        if not flow_setup_ack.parse(pkt.body) :
+            logging.error("Failed to parse FLOW_SETUP_ACK message.")
+            return
+        src_addr = flow_setup_ack.src_addr
+        dst_addr = flow_setup_ack.dst_addr
+        flow_id = flow_setup_ack.flow_id
+
+        local_flow_id = self.m_flowManager.get_flow_by_conn(src_addr, dst_addr)
+        if not local_flow_id:
+            logging.error(f"Received FLOW_SETUP_ACK for unknown flow: {flow_id} from {src_addr} to {dst_addr}.")
+            return
+        
+        if local_flow_id != flow_id:
+            self.m_flowManager.remove_flow(local_flow_id)
+            flow_entry = FlowEntry(flow_id, src_addr, dst_addr, FLOW_STATE_ESTABLISHED)
+            self.m_flowManager.flows_by_id[flow_id] = flow_entry
+            self.m_flowManager.flows_by_conn[(src_addr[0], src_addr[1], dst_addr[0], dst_addr[1])] = flow_id
+        else :
+            self.m_flowManager.update_flow_state(flow_id, FLOW_STATE_ESTABLISHED)
+
+        if self.m_detailFlag :
+            print(f"[{time.strftime('%Y-%m-%d %X', time.localtime())}][{self.m_selfAddress[0]}:{self.m_selfAddress[1]}] Flow setup ACK: flow_id={flow_id}, src_addr={src_addr}, dst_addr={dst_addr}.")
+
+    def tear_down_flow(self, flow_id) :
+        flow_entry = self.m_flowManager.get_flow_by_id(flow_id)
+        if not flow_entry:
+            logging.error(f"Flow {flow_id} does not exist.")
+            return False
+        self.m_flowManager.update_flow_state(flow_id, FLOW_STATE_CLOSING)
+
+        teardown_msg = FlowTeardownMsg(flow_id)
+        pkt = PepPacket(PepHeader(PepPacketType['FLOW_TEAR_DOWN']), teardown_msg.packed())
+        self.m_udpSocket.sendto(pkt.packed(), self.m_peerAddress)
+
+        if self.m_detailFlag :
+            print(f"[{time.strftime('%Y-%m-%d %X', time.localtime())}][{self.m_selfAddress[0]}:{self.m_selfAddress[1]}] Flow tear down: flow_id={flow_id}, src_addr={flow_entry.src_addr}, dst_addr={flow_entry.dst_addr}.")
+
+        return True
+
+    def handle_flow_teardown(self, pkt) :
+        teardown_msg = FlowTeardownMsg()
+        if not teardown_msg.parse(pkt.body) :
+            logging.error("Failed to parse FLOW_TEAR_DOWN message.")
+            return
+        
+        flow_id = teardown_msg.flow_id
+        if self.m_flowManager.update_flow_state(flow_id, FLOW_STATE_CLOSED) :
+            if self.m_detailFlag:
+                flow_entry = self.m_flowManager.get_flow_by_id(flow_id)
+                if flow_entry :
+                    print(f"[{time.strftime('%Y-%m-%d %X', time.localtime())}][{self.m_selfAddress[0]}:{self.m_selfAddress[1]}] Flow tear down: flow_id={flow_id}, src_addr={flow_entry.src_addr}, dst_addr={flow_entry.dst_addr}.")
+            else :
+                logging.error(f"Flow {flow_id} not found for tear down.")
+    
+    def cleanup_expired_flows(self) :
+        """ Cleanup expired flows based on the flow timeout. """
+        self.m_flowManager.cleanup_expired_flows()
+        if self.m_detailFlag :
+            print(f"[{time.strftime('%Y-%m-%d %X', time.localtime())}][{self.m_selfAddress[0]}:{self.m_selfAddress[1]}] Cleaned up expired flows.")
+
     def HandleLog(self, logLevel, logType, log, detailFlag=False) :
         if logLevel == 'DEBUG' :
             logging.debug(logType + log)
@@ -321,7 +572,13 @@ class pepApp :
 
     def EnqueuePackets(self, msg, tcpSourceAddr=None, tcpDestinationAddr=None, contents=b"") :
         if msg != ScProtectedMsg['TCP_RAW_DATA'] :
-            scPayLoad = SCPayload(msg, tcpSourceAddr, tcpDestinationAddr, contents)
+            flow_id = None
+            if self.useFlowId and tcpSourceAddr and tcpDestinationAddr :
+                flow_id = self.m_flowManager.get_flow_by_conn(tcpSourceAddr, tcpDestinationAddr)
+                flow_entry = self.m_flowManager.get_flow_by_id(flow_id) if flow_id else None
+                if not flow_id or (flow_entry and flow_entry.state == FLOW_STATE_CLOSED) :
+                    flow_id = self.setup_flow(tcpSourceAddr, tcpDestinationAddr)
+            scPayLoad = SCPayload(msg, tcpSourceAddr, tcpDestinationAddr, contents, flow_id)
             buf = (c_ubyte * self.m_cp.pktsize).from_buffer_copy(scPayLoad.packed())         # class bytes to ctypes.c_ubyte_Array
             streamc.enqueue_packet(self.m_enc, self.m_currentMaxSourceId+1, buf)
             self.m_currentMaxSourceId += 1
@@ -332,7 +589,13 @@ class pepApp :
             num = math.ceil(len(contents) / MsgDataMaxLength)
             for i in range(num) :
                 tcpRawData = contents[i * MsgDataMaxLength : (i+1) * MsgDataMaxLength] # class 'bytes'
-                scPayLoad = SCPayload(msg, tcpSourceAddr, tcpDestinationAddr, tcpRawData)
+                flow_id = None
+                if self.useFlowId and tcpSourceAddr and tcpDestinationAddr :
+                    flow_id = self.m_flowManager.get_flow_by_conn(tcpSourceAddr, tcpDestinationAddr)
+                    flow_entry = self.m_flowManager.get_flow_by_id(flow_id) if flow_id else None
+                    if not flow_id or (flow_entry and flow_entry.state == FLOW_STATE_CLOSED) :
+                        flow_id = self.setup_flow(tcpSourceAddr, tcpDestinationAddr)
+                scPayLoad = SCPayload(msg, tcpSourceAddr, tcpDestinationAddr, contents, flow_id)
                 buf = (c_ubyte * self.m_cp.pktsize).from_buffer_copy(scPayLoad.packed())    # class bytes to ctypes.c_ubyte_Array
                 streamc.enqueue_packet(self.m_enc, self.m_currentMaxSourceId+1, buf)
                 self.m_currentMaxSourceId += 1
@@ -891,6 +1154,17 @@ class pepApp :
         elif pkt.header.mtype == PepPacketType['HEARTBEAT_ACK'] :
             logging.debug("[HEARTBEAT_ACK] heartbeat ACK received.")    # nothing needs to be done here, since response update has been done when reading packets from channel
         
+        elif pkt.header.mtype == PepPacketType['FLOW_SETUP'] :
+            # Handle flow setup request from peer PEPesc
+            self.handle_flow_setup(pkt)
+        
+        elif pkt.header.mtype == PepPacketType['FLOW_SETUP_ACK'] :
+            # Handle flow setup ACK from peer PEPesc
+            self.handle_flow_setup_ack(pkt)
+
+        elif pkt.header.mtype == PepPacketType['FLOW_TEAR_DOWN'] :
+            # Handle flow teardown request from peer PEPesc
+            self.handle_flow_teardown(pkt)
         else :
             logging.debug("Unknown PepPacket type")
 
@@ -910,6 +1184,18 @@ class pepApp :
 
             scPayLoad = SCPayload()
             scPayLoad.parse(payload)
+            if scPayLoad.use_flow_id and scPayLoad.flow_id:
+                flow_entry = self.m_flowManager.get_flow_by_id(scPayLoad.flow_id)
+                if not flow_entry:
+                    logging.warning("Flow ID %d not found, ignoring payload." % scPayLoad.flow_id)
+                    continue
+                scPayLoad.tcpSourceAddr = flow_entry.src_addr
+                scPayLoad.tcpDestinationAddr = flow_entry.dst_addr
+
+            if not scPayLoad.tcpSourceAddr or not scPayLoad.tcpDestinationAddr :
+                logging.warning("TCP source or destination address is None, ignoring payload.")
+                continue
+
             neighbor = scPayLoad.tcpDestinationAddr
             remote   = scPayLoad.tcpSourceAddr
             recvAddr = (remote[0], remote[1], neighbor[0], neighbor[1])
@@ -932,6 +1218,12 @@ class pepApp :
                     del self.m_linkToBeClosed[recvAddr]
                     del self.m_tcpRecvBufLen[recvAddr]
                     del self.m_tcpSentBufLen[sendAddr]
+
+                    if self.m_useFlowId:
+                        flow_id = self.m_flowManager.get_flow_by_conn(neighbor, remote)
+                        if flow_id:
+                            self.tear_down_flow(flow_id)
+
                     if self.m_detailFlag :
                         print("[%s][%s:%d] Close channel with %s:%d."\
                             % (time.strftime('%Y-%m-%d %X',time.localtime()), self.m_selfAddress[0], self.m_selfAddress[1], neighbor[0], neighbor[1]))
@@ -996,6 +1288,10 @@ class pepApp :
                     del self.m_tcpRecvBufLen[recvAddr]
                     del self.m_tcpSentBufLen[sendAddr]
                     
+                    if self.m_useFlowId:
+                        flow_id = self.m_flowManager.get_flow_by_conn(neighbor, remote)
+                        if flow_id:
+                            self.tear_down_flow(flow_id)
                     if self.m_detailFlag :
                         print("[%s][%s:%d] Close channel with %s:%d."\
                             % (time.strftime('%Y-%m-%d %X',time.localtime()), self.m_selfAddress[0], self.m_selfAddress[1], neighbor[0], neighbor[1]))
@@ -1100,13 +1396,24 @@ class pepApp :
     # which are used to create tcpHeader to ensure successful packet forwarding
     def GetOriginalDst(self, sock) :
         try :
-            SO_ORIGINAL_DST = 80
-            SOCKADDR_MIN = 16
-            sockaddr = sock.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, SOCKADDR_MIN)
-            (proto, port, a, b, c, d) = struct.unpack('!HHBBBB', sockaddr[:8])
-            assert(socket.htons(proto) == socket.AF_INET)
-            ip = '%d.%d.%d.%d' % (a, b, c, d)
-            return (ip, port)
+            if self.m_ipv6:
+                # For IPv6, use SO_ORIGINAL_DST to get the original destination address
+                IP6T_SO_ORIGINAL_DST = 80
+                SOL_IPV6 = 41
+                SOCKADDR_IN6_SIZE = 28
+                sockaddr = sock.getsockopt(SOL_IPV6, IP6T_SO_ORIGINAL_DST, SOCKADDR_IN6_SIZE)
+                port = struct.unpack('!H', sockaddr[2:4])[0]
+                addr = sockaddr[8:24]
+                ip = socket.inet_ntop(socket.AF_INET6, addr)
+                return (ip, port)
+            else:
+                # For IPv4, use SO_ORIGINAL_DST to get the original destination address
+                SO_ORIGINAL_DST = 80
+                SOCKADDR_MIN = 16
+                sockaddr = sock.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, SOCKADDR_MIN)
+                (proto, port, a, b, c, d) = struct.unpack('!HHBBBB', sockaddr[:8])
+                ip = '%d.%d.%d.%d' % (a, b, c, d)
+                return (ip, port)
         except socket.error as e :
             if e.args[0] == errno.ENOPROTOOPT :
                 return sock.getsockname()
@@ -1175,6 +1482,8 @@ class pepApp :
 
     # Main loop
     def Start(self) :
+        last_flow_cleanup_time = time.time()
+        flow_cleanup_interval = 60  # seconds
         while True :
             try :
                 if self.m_selfClose :
@@ -1183,6 +1492,9 @@ class pepApp :
                 udpPollEvents = (select.POLLIN)
 
                 currentTime = time.time()
+                if currentTime - last_flow_cleanup_time >= flow_cleanup_interval:
+                    self.m_flowManager.cleanup_expired_flows()
+                    last_flow_cleanup_time = currentTime
                 if not self.m_peerOnline :
                     if currentTime - self.m_lastHandShakeTime >= HandShakeInterval :
                         udpPollEvents |= select.POLLOUT
@@ -1296,7 +1608,8 @@ if __name__ == "__main__" :
     parser.add_argument('--ConstBw', required=False, default=None, type=BandwidthParameterUnit, help="Constant rate mode(Mbps)")
     parser.add_argument('-d', '--detail', action='store_true', default=False, help="Display the details")
     parser.add_argument('-l', '--logging', required=False, type=str, default=None, choices=['INFO', 'WARNING', 'ERROR', 'DEBUG'], help="Save the logs, choices:INFO, WARNING, ERROR, DEBUG(default:ERROR)")
-    
+    parser.add_argument('--ipv6', action='store_true', help='use IPv6 address (default: IPv4)')
+    parser.add_argument('--disableFlowId', action='store_true', default=False, help="Disable flow ID management, which is used to identify TCP connections")
     args = parser.parse_args()
     
     logLevel = logging.ERROR if not args.logging else getattr(logging, args.logging.upper())

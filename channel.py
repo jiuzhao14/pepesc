@@ -224,7 +224,8 @@ def OpenOutConnChannel(chans, neighbor, remote, maxWaitTime) :
         Need to handle non-blocking connect()
     """
     chid = FindOneFreeChannel(chans)
-    sockfd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if (':' in neighbor[0]) else socket.AF_INET
+    sockfd = socket.socket(family, socket.SOCK_STREAM)
     sockfd.setblocking(0)
     err = sockfd.connect_ex(neighbor)
     ch = Channel(sockfd, neighbor, remote, maxWaitTime)

@@ -1,6 +1,7 @@
 import struct
 import pickle
-
+import socket
+import logging
 from ctypes import c_ushort, c_ubyte, c_int, sizeof
 
 # Control parameters of pepesc
@@ -10,16 +11,14 @@ from ctypes import c_ushort, c_ubyte, c_int, sizeof
 # including pep packet type and length
 PepHeaderLength = sizeof(c_ubyte) + sizeof(c_ushort)
 
-# Length of TCP header,
-# contains 4 unsigned shorts and 8 unsigned chars,
-# including real data length, destination address and port
-TcpHeaderLength = 4 * sizeof(c_ushort) + 8 * sizeof(c_ubyte)
+# Flow ID Header Length (message type + flow id + length)
+FlowIdHeaderLength = sizeof(c_ushort) + sizeof(c_int) + sizeof(c_ushort)
 
 # The maximum length of the source data that can be filled in the sc-udp package
-MsgDataMaxLength = 1430
+MsgDataMaxLength = 1411
 
 # class SCPayload's packed length
-SCPayloadPackedLength = TcpHeaderLength + MsgDataMaxLength
+SCPayloadPackedLength = FlowIdHeaderLength + MsgDataMaxLength
 
 # class parameters in pystreamc.py
 PacketSize = SCPayloadPackedLength
@@ -102,6 +101,110 @@ PacketInfoType = {
                 'REPAIR_PACKET': 10001
                  }
 
+
+def ipv4_to_ipv6_mapped(ipv4_address):
+    """Convert an IPv4 address to an IPv6-mapped address."""
+    try:
+        socket.inet_pton(socket.AF_INET6, ipv4_address)
+        return ipv4_address  # Already an IPv6 address
+    except socket.error:
+        pass
+    try:
+        socket.inet_pton(socket.AF_INET, ipv4_address)
+        return f"::ffff:{ipv4_address}"  # Convert to IPv6-mapped address
+    except socket.error:
+        return ipv4_address  # Not a valid IPv4 address, return as is
+
+def ipv6_to_ipv4_mapped(ipv6_address):
+    """Convert an IPv6-mapped address to an IPv4 address."""
+    if ipv6_address.startswith("::ffff:"):
+        ipv4_part = ipv6_address[7:]
+        try:
+            socket.inet_pton(socket.AF_INET, ipv4_part)
+            return ipv4_part  # Return the IPv4 address
+        except socket.error:
+            pass
+    return ipv6_address  # Not an IPv6-mapped address, return as is
+
+def pack_ip_address(ip_addr):
+    """Pack an IP address (IPv6) into bytes."""
+    mapped_addr = ipv4_to_ipv6_mapped(ip_addr)
+    try:
+        return socket.inet_pton(socket.AF_INET6, mapped_addr)
+    except socket.error as e:
+        raise ValueError(f"Invalid IP address: {ip_addr}") from e
+    
+def unpack_ip_address(ip_bytes):
+    """Unpack bytes into an IP address (IPv6)."""
+    try:
+        ipv6_addr = socket.inet_ntop(socket.AF_INET6, ip_bytes)
+        return ipv6_to_ipv4_mapped(ipv6_addr)
+    except socket.error as e:
+        raise ValueError(f"Invalid bytes for IP address: {ip_bytes}") from e
+
+class FlowSetupMsg:
+
+    def __init__(self, src_addr=None, dst_addr=None, flow_id=None):
+        """FlowSetupMsg is used to setup a flow between two PEPescs.
+        It contains the following members:
+            - src_addr: source address of the flow, tuple type, (ip, port)
+            - dst_addr: destination address of the flow, tuple type, (ip, port)
+            - flow_id: flow id of the flow, int type
+        """
+        self.src_addr = src_addr  # tuple type, (ip, port)
+        self.dst_addr = dst_addr  # tuple type, (ip, port)
+        self.flow_id  = flow_id   # int type, flow id for the flow
+    def packed(self):
+        src_ip_bin = pack_ip_address(self.src_addr[0])
+        dst_ip_bin = pack_ip_address(self.dst_addr[0])
+        if self.flow_id is not None:
+            return struct.pack('!HHI', self.src_addr[1], self.dst_addr[1], self.flow_id) + src_ip_bin + dst_ip_bin
+        else:
+            return struct.pack('!HH', self.src_addr[1], self.dst_addr[1]) + src_ip_bin + dst_ip_bin
+    def parse(self, data):
+        if len(data) == 40:  # 2 ports (2*2 bytes) + 1 flow_id (4 bytes) + 2 IP addresses (16 bytes each)
+            self.src_addr = (None, None)
+            self.dst_addr = (None, None)
+
+            self.src_addr = (None, struct.unpack('!H', data[0:2])[0])  # source port
+            self.dst_addr = (None, struct.unpack('!H', data[2:4])[0])  # destination port
+            self.flow_id = struct.unpack('!I', data[4:8])[0]
+
+            self.src_addr = (unpack_ip_address(data[8:24]), self.src_addr[1])  # source IP
+            self.dst_addr = (unpack_ip_address(data[24:40]), self.dst_addr[1])
+        elif len(data) == 36:
+            self.src_addr = (None, None)
+            self.dst_addr = (None, None)
+            self.flow_id  = None
+
+            self.src_addr = (None, struct.unpack('!H', data[0:2])[0])  # source port
+            self.dst_addr = (None, struct.unpack('!H', data[2:4])[0])  # destination port
+            
+            self.src_addr = (unpack_ip_address(data[4:20]), self.src_addr[1])  # source IP
+            self.dst_addr = (unpack_ip_address(data[20:36]), self.dst_addr[1])
+        else:
+            raise ValueError(f"Invalid data length for FlowSetupMsg: {len(data)}. Expected 36 or 40 bytes.")
+            return False
+        return True
+
+class FlowTeardownMsg:
+
+    def __init__(self, flow_id=None):
+        """FlowTeardownMsg is used to teardown a flow between two PEPescs.
+        It contains the following members:
+            - flow_id: flow id of the flow, int type
+        """
+        self.flow_id = flow_id  # int type, flow id for the flow
+
+    def packed(self):
+        return struct.pack('!I', self.flow_id)
+    def parse(self, data):
+        if len(data) != 4:
+            print(f"Error: Invalid data length for FlowTeardownMsg: {len(data)}. Expected 4 bytes.")
+            return False
+        self.flow_id = struct.unpack('!I', data)[0]
+        return True
+
 class PepHeader :
     """ PEPesc's protocol header
         The header contains two int-length members. It must always be packed into a
@@ -131,41 +234,87 @@ class PepHeader :
         self.length = struct.unpack('H', data[sizeof(c_ubyte) : ])[0]
 
 class SCPayload() :
-    def __init__(self, msg=None, tcpSourceAddr=None, tcpDestinationAddr=None, msgData=b"") :
+    def __init__(self, msg=None, tcpSourceAddr=None, tcpDestinationAddr=None, msgData=b"", flow_id=None) :
+        """ SCPayload is the payload of the sc-udp packet.
+            It contains the following members:
+                - msg: message type, int type
+                - tcpSourceAddr: source address of TCP connection, tuple type, (ip, port)
+                - tcpDestinationAddr: destination address of TCP connection, tuple type, (ip, port)
+                - msgData: data of the message, class 'bytes'
+                - msgDataLength: length of msgData, int type
+        """
         self.msg                = msg                   # int type
         self.tcpSourceAddr      = tcpSourceAddr         # tuple type, (ip, port)
         self.tcpDestinationAddr = tcpDestinationAddr    # tuple type, (ip, port)
         self.msgData            = msgData               # class 'bytes'
         self.msgDataLength      = len(msgData)          # int type
-    
-    def packed(self) :
-        tcpSourceIpv4Numbers = [int(i) for i in self.tcpSourceAddr[0].split('.')]
-        tcpDestIpv4Numbers   = [int(i) for i in self.tcpDestinationAddr[0].split('.')]
-        filler = ' ' * (MsgDataMaxLength - len(self.msgData))
-
-        # C Type: unsigned short
-        payload =  struct.pack('H'*4, self.msg, self.msgDataLength, self.tcpSourceAddr[1], self.tcpDestinationAddr[1])
-        # C Type: unsigned char
-        payload += struct.pack('B'*4, tcpSourceIpv4Numbers[0], tcpSourceIpv4Numbers[1], tcpSourceIpv4Numbers[2], tcpSourceIpv4Numbers[3])
-        payload += struct.pack('B'*4, tcpDestIpv4Numbers[0], tcpDestIpv4Numbers[1], tcpDestIpv4Numbers[2], tcpDestIpv4Numbers[3])
-        payload += self.msgData
-        payload += filler.encode()
-
-        return payload
-
-    def parse(self, payload) :
-        if len(payload) != SCPayloadPackedLength :
-            print("Error: payload length not equal to specify packing length, cannot parse.")
-            return
+        self.flow_id           = flow_id               # int type, flow id for the message
+        self.use_flow_id        = flow_id is not None
         
-        controlDatas = struct.unpack('H'*4+'B'*8, payload[0 : TcpHeaderLength])
-        self.msg                = controlDatas[0]
-        self.msgDataLength      = controlDatas[1]
-        self.tcpSourceAddr      = ('.'.join([str(i) for i in controlDatas[4:8]]), controlDatas[2])
-        self.tcpDestinationAddr = ('.'.join([str(i) for i in controlDatas[8:12]]), controlDatas[3])
+    def packed(self) :
+        if self.use_flow_id:
+            filler = ' ' * (MsgDataMaxLength - self.msgDataLength)
+            payload = struct.pack('!HIH',
+                self.msg,
+                self.flow_id,
+                self.msgDataLength
+            )
+            payload += self.msgData
+            payload += filler.encode()
 
-        self.msgData = payload[TcpHeaderLength : TcpHeaderLength+self.msgDataLength]
+            return payload
 
+        else:
+            filler = ' ' * (MsgDataMaxLength - self.msgDataLength)
+            payload = struct.pack('!HHHH',
+                self.msg,
+                self.msgDataLength,
+                self.tcpSourceAddr[1],  # source port
+                self.tcpDestinationAddr[1]  # destination port
+            )
+            src_bin = pack_ip_address(self.tcpSourceAddr[0])
+            dst_bin = pack_ip_address(self.tcpDestinationAddr[0])
+            payload += src_bin
+            payload += dst_bin
+            payload += self.msgData
+            payload += filler.encode()
+
+            return payload
+    def parse(self, payload) :
+        if len(payload) >= 8:
+            try:
+                msg, flow_id, msgDataLength = struct.unpack('!HIH', payload[0:8])
+                self.msg                = msg
+                self.flow_id            = flow_id
+                self.msgDataLength      = msgDataLength
+                self.use_flow_id        = True
+                self.msgDataLength      = msgDataLength
+                self.msgData            = payload[8:8 + msgDataLength]
+                self.tcpSourceAddr      = None
+                self.tcpDestinationAddr = None
+                return
+            except struct.error as e:
+                print(f"Error unpacking SCPayload with flow_id: {e}")
+                pass
+        if len(payload) >= 40:
+            try:
+                msg, msgDataLength, src_port, dst_port = struct.unpack('!HHHH', payload[0:8])
+                src_ip = unpack_ip_address(payload[8:24])
+                dst_ip = unpack_ip_address(payload[24:40])
+                self.tcpSourceAddr      = (src_ip, src_port)  # source address
+                self.tcpDestinationAddr = (dst_ip, dst_port)  # destination address
+                if 40 + msgDataLength > len(payload):
+                    self.msgData = payload[40:40+self.msgDataLength]
+                else:
+                    self.msgData = payload[40:]
+                    self.msgDataLength = len(self.msgData)
+                self.flow_id = None
+                self.use_flow_id = False
+                return
+            except struct.error as e:
+                logging.error(f"Failed to parse SCPayload: {e}")
+        raise ValueError(f"Invalid payload length for SCPayload: {len(payload)}. Expected at least 8 or 40 bytes.")
+    
 class PepPacket :
     def __init__(self, header = None, body = None) :
         if not header:
