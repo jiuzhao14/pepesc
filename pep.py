@@ -17,7 +17,7 @@ from ctypes      import sizeof, c_int, c_ubyte, string_at, byref, POINTER, cast
 from pystreamc   import DEC_ALLOC, parameters, streamc
 from channel     import CH_READ, CH_WRITE, OpenTcpListenChannel, OpenUdpChannel, OpenInConnChannel, OpenOutConnChannel, PollChannels, CloseChannel
 from protocol    import *
-
+from typing import Deque,Dict,Optional
 import cProfile
 
 # Flow ID
@@ -152,67 +152,49 @@ class FlowManager :
             return True
         return False
 
+class InfoQueue:
+    def __init__(self, expiration_time= 2.0):
+        self.sourceQueue: Deque[PacketInfo] = deque()
+        self.repairQueue: Deque[PacketInfo] = deque()
+        self.sourceIndex: Dict[int, PacketInfo] = {}
+        self.repairIndex: Dict[int, PacketInfo] = {}
+        self.expiration_time = expiration_time
 
-
-class InfoQueue :
-    """ The information queue for sent packets, 
-        divided into two queues: source queue and repair queue.
-    """
-    def __init__(self) :
-        self.sourceQueue = []
-        self.repairQueue = []
-        
-    def Add(self, pktType, pktId, sendTime, anotherPktNum, delivered, firstSentTime, deliveredTime) :
+    def Add(self, pktType, pktId, sendTime, anotherPktNum, delivered, firstSentTime, deliveredTime):
         pktInfo = PacketInfo(pktId, pktType, sendTime, anotherPktNum, delivered, firstSentTime, deliveredTime)
-        if pktInfo.pktType == PacketInfoType['SOURCE_PACKET'] :
+        if pktInfo.pktType == PacketInfoType['SOURCE_PACKET']:
             self.sourceQueue.append(pktInfo)
-        else :
+            self.sourceIndex[pktId] = pktInfo
+        else:
             self.repairQueue.append(pktInfo)
-    
-    def Find(self, pktType, pktId) :
-        """ Binary search
-            To obtain the information of the specified id of packets when they were sent out,
-        """
-        pos = -1
-        resultInfo = None
-        if pktType == PacketInfoType['SOURCE_PACKET'] :
-            left = 0
-            right = len(self.sourceQueue) - 1
-            while left <= right :
-                mid = int(left + (right - left) / 2)
-                if self.sourceQueue[mid].pktId < pktId :
-                    left = mid + 1
-                elif self.sourceQueue[mid].pktId > pktId :
-                    right = mid - 1
-                else :
-                    pos = mid
-                    resultInfo = self.sourceQueue[mid]
-                    break
-            if pos >= 0 :
-                self.sourceQueue = self.sourceQueue[pos + 1 : ]
-        
-        else :
-            left = 0
-            right = len(self.repairQueue) - 1
-            while left <= right :
-                mid = int(left + (right - left) / 2)
-                if self.repairQueue[mid].pktId < pktId :
-                    left = mid + 1
-                elif self.repairQueue[mid].pktId > pktId :
-                    right = mid - 1
-                else :
-                    pos = mid
-                    resultInfo = self.repairQueue[mid]
-                    break
-            if pos >= 0 :
-                self.repairQueue = self.repairQueue[pos + 1 : ]
-        return resultInfo
-    
-    def GetSourceQueueSize(self) :
+            self.repairIndex[pktId] = pktInfo
+
+    def Find(self, pktType, pktId) -> Optional[PacketInfo]:
+        if pktType == PacketInfoType['SOURCE_PACKET']:
+            packetInfo = self.sourceIndex.pop(pktId, None)
+            if packetInfo:
+                self.sourceQueue.remove(packetInfo)
+        else:
+            packetInfo = self.repairIndex.pop(pktId, None)
+            if packetInfo:
+                self.repairQueue.remove(packetInfo)
+        self._cleanup_expired_packets(self.sourceQueue, self.sourceIndex)
+        self._cleanup_expired_packets(self.repairQueue, self.repairIndex)
+        return packetInfo
+
+    def GetSourceQueueSize(self):
+        # self._cleanup_expired_packets(self.sourceQueue, self.sourceIndex)
         return len(self.sourceQueue)
     
-    def GetRepairQueueSize(self) :
+    def GetRepairQueueSize(self):
+        # self._cleanup_expired_packets(self.repairQueue, self.repairIndex)
         return len(self.repairQueue)
+    # 注意性能问题
+    def _cleanup_expired_packets(self, queue: Deque[PacketInfo], index: Dict[int, PacketInfo]):
+        current_time = time.time()
+        while queue and (current_time - queue[0].sendTime) > self.expiration_time:
+            expired_packet = queue.popleft()
+            del index[expired_packet.pktId]
 
 class Sample:
     def __init__(self,t=0.0,v=0) :
@@ -851,6 +833,8 @@ class pepApp :
             self.m_lastStuckInorder = inorder
 
         resultInfo = self.m_pktInfoQueue.Find(latestRecvPktType, latestRecvPktId)
+        logging.debug('RepairQueueSize : {}'.format(self.m_pktInfoQueue.GetRepairQueueSize()))
+        logging.debug('SourceQueueSize : {}'.format(self.m_pktInfoQueue.GetSourceQueueSize()))
         sendTime, otherTypePacketNum = resultInfo.sendTime, resultInfo.anotherPktNum
         deliveredAsOfSend, firstSentTime, deliveredTime = resultInfo.delivered, resultInfo.firstSentTime, resultInfo.deliveredTime
         recvAckTime = time.time()
