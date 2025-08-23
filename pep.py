@@ -419,6 +419,26 @@ class pepApp :
         self.m_flowManager = FlowManager()
         self.useFlowId = True
 
+        self.m_testModeServer = False
+        self.m_testModeClient = False
+        self.m_testBytes = 10240
+        self.m_testDuration = 0
+        self.m_testStartTime = 0
+        self.m_testEndTime = 0
+        self.m_testActive = False
+        
+        self.m_pureConstBw = None
+        self.m_sendInterval = 0.0
+        self.m_lastSendTime = 0.0
+
+        self.total_bytes = 0
+        self.last_log_time = time.time()
+        self.log_interval = 1.0  # seconds
+
+        self.m_fixedRepairInterval = None
+        self.m_sourcePacketCounter = 0
+        self.m_useFixedRepairInterval = False
+
     def SetAttribute(self, args) :
         self.m_selfAddress   = (args.selfIp, args.selfPort)
         self.m_peerAddress   = (args.peerIp, args.peerPort)
@@ -452,6 +472,20 @@ class pepApp :
         self.m_udpChid = OpenUdpChannel(self.m_channels, self.m_udpSocket)
 
         self.m_useFlowId = not args.disableFlowId if hasattr(args, 'disableFlowId') else True
+
+        self.m_testModeServer = args.testModeServer
+        self.m_testModeClient = args.testModeClient
+        self.m_testBytes = args.testBytes
+        self.m_testDuration = args.testDuration
+        self.m_pureConstBw = float(args.PureconstBw[0:-4]) * 1024 * 1024 / 8 if args.PureconstBw else None
+        if self.m_pureConstBw :
+            self.m_sendInterval = ScPacketSize / self.m_pureConstBw
+        
+        if args.fixedRepairInterval and args.fixedRepairInterval > 0:
+            self.m_fixedRepairInterval = args.fixedRepairInterval
+            self.m_useFixedRepairInterval = True
+            if self.m_detailFlag :
+                print(f"Using fixed repair interval: {self.m_fixedRepairInterval} .")
         return 
     
     def setup_flow(self, src_addr, dst_addr) :
@@ -571,7 +605,7 @@ class pepApp :
 
 
     def EnqueuePackets(self, msg, tcpSourceAddr=None, tcpDestinationAddr=None, contents=b"") :
-        if msg != ScProtectedMsg['TCP_RAW_DATA'] :
+        if msg != ScProtectedMsg['TCP_RAW_DATA']:
             flow_id = None
             if self.useFlowId and tcpSourceAddr and tcpDestinationAddr :
                 flow_id = self.m_flowManager.get_flow_by_conn(tcpSourceAddr, tcpDestinationAddr)
@@ -826,10 +860,17 @@ class pepApp :
 
     def SendDataPackets(self) :
         # Continue to send data packets if there is data and cWnd allows
-        while self.m_cWnd > self.m_packetsInFlight :
+        while (not self.m_pureConstBw and self.m_cWnd > self.m_packetsInFlight) or \
+            (self.m_pureConstBw and True):
             currentTime = time.time()
+
+            if self.m_pureConstBw :
+                remainTime = currentTime - self.m_lastPacketSentTime - self.m_sendInterval
+                if remainTime < 0 :
+                    break
+                self.m_lastPacketSentTime = currentTime
             # if pacing, sending is controlled by pacingTimer
-            if self.m_pacing == True and self.m_cWnd != self.m_initCWnd :
+            elif self.m_pacing == True and self.m_cWnd != self.m_initCWnd :
                 remainTime = currentTime  - self.m_lastPacketSentTime - self.m_pacingTimer
                 if remainTime < 0 :
                     break
@@ -841,12 +882,14 @@ class pepApp :
             # Decide whether to send repair packet
             if self.TimeToSendRepairPacket() == True :
                 if random.uniform(0, 1) < 0.95 :
-                    cpkt = streamc.output_repair_packet_short(self.m_enc, 128)
+                    cpkt = streamc.output_repair_packet(self.m_enc)
                 else :
                     cpkt = streamc.output_repair_packet(self.m_enc)
             # Decide whether to send source packet
             elif self.m_lastSentSourceId < self.m_currentMaxSourceId and cpkt == None :
                 cpkt = streamc.output_source_packet(self.m_enc)
+                if self.m_useFixedRepairInterval and cpkt and cpkt.contents.sourceid != -1:
+                    self.m_sourcePacketCounter += 1
             if cpkt == None :
                 break
 
@@ -884,10 +927,13 @@ class pepApp :
             # Free the packet and pktstr, then count in-flight
             streamc.free_packet(cpkt)
             streamc.free_serialized_packet(pktstr)
-            self.m_packetsInFlight += 1
+            if not self.m_pureConstBw :
+                self.m_packetsInFlight += 1
             
+            if self.m_pureConstBw:
+                self.m_pacingTimer = self.m_sendInterval
             # Set the next sending time according to the pacing rate
-            if self.m_pacing == True :
+            elif self.m_pacing == True :
                 if self.m_pacingTimer == 0 :
                     # print("Current Pacing Rate %f." % self.m_pacingRate)
                     # print("Timer is in expired state, activate it %f." % self.CalculateBytesTxTime())
@@ -901,6 +947,11 @@ class pepApp :
             
 
     def TimeToSendRepairPacket(self) :
+        if self.m_useFixedRepairInterval and self.m_fixedRepairInterval > 0 :
+            if self.m_sourcePacketCounter >= self.m_fixedRepairInterval :
+                self.m_sourcePacketCounter = 0
+                return True
+            return False
         # If all currently existing source packets are sent, PEPesc will be marked as idle 
         # and use 'self.m_numSentRepairAfterIdle' to count repair packets sent. 
         # Until new data arrives, pepesc will get out of the idle state 
@@ -1032,7 +1083,9 @@ class pepApp :
             threshold = self.m_initCWnd if self.m_activeProbeBw else 1000
             if rpkt.contents.repairid != -1 :
                 self.SendDataAck()
-            elif self.m_numRecvSinceLastSourceAck >= SourceAckInterval or rpkt.contents.sourceid < threshold :
+            elif self.m_numRecvSinceLastSourceAck >= SourceAckInterval \
+                or rpkt.contents.sourceid < threshold \
+                or currentTime - self.m_lastDataAckSendTime > 1/2 * self.m_rttt:
                 self.m_numRecvSinceLastSourceAck = 0
                 self.SendDataAck()
             
@@ -1191,6 +1244,20 @@ class pepApp :
                     continue
                 scPayLoad.tcpSourceAddr = flow_entry.src_addr
                 scPayLoad.tcpDestinationAddr = flow_entry.dst_addr
+
+            if self.m_testModeServer:
+                self.total_bytes += len(scPayLoad.msgData)
+                current_time = time.time()
+                elapsed_time = current_time - self.last_log_time
+                if elapsed_time >= self.log_interval:
+                    throughput = (self.total_bytes * 8) / (elapsed_time * 1000 * 1000)  # Mbps
+                    self.last_log_time = current_time
+
+                    with open('throughtput_log.txt', 'a') as f:
+                        log_message = "[%s] Throughput: %.3f Mbps\n" % (time.strftime('%Y-%m-%d %X', time.localtime()), throughput)
+                        f.write(log_message)
+                        print(log_message.strip())
+                    self.total_bytes = 0
 
             if not scPayLoad.tcpSourceAddr or not scPayLoad.tcpDestinationAddr :
                 logging.warning("TCP source or destination address is None, ignoring payload.")
@@ -1448,7 +1515,14 @@ class pepApp :
             log = "Connect peer PEPesc %s:%d successfully." % (self.m_peerAddress[0], self.m_peerAddress[1])
             if self.m_detailFlag :
                 print("[%s][%s:%d] %s" % (time.strftime('%Y-%m-%d %X',time.localtime()), self.m_selfAddress[0], self.m_selfAddress[1], log))
-
+            if self.m_testModeClient:
+                self.m_testStartTime = time.time()
+                self.m_testEndTime = self.m_testStartTime + self.m_testDuration if self.m_testDuration > 0 else 0
+                self.m_testActive = True
+                print(f"Test mode started, will run for {self.m_testDuration} seconds." if self.m_testDuration > 0 else "Test mode started, will run until manually stopped.")
+    
+    def generate_random_bytes(self, size):
+        return bytes(random.getrandbits(8) for _ in range(size))
     
     # Close connection between PEP entities
     def ClosePEPConnection(self, pkt=None) :
@@ -1509,6 +1583,14 @@ class pepApp :
                         if self.m_cWnd > self.m_packetsInFlight and self.m_inorderAck.inorder < self.m_currentMaxSourceId :
                             udpPollEvents |= select.POLLOUT
 
+                        if self.m_testModeClient and self.m_testActive:
+                            if self.m_testDuration > 0 and currentTime >= self.m_testEndTime:
+                                self.m_testActive = False
+                                print("Test mode ended after reaching the specified duration.")
+                            elif self.m_currentMaxSourceId - self.m_lastSentSourceId < 50:
+                                data_to_send = self.generate_random_bytes(self.m_testBytes)
+                                self.EnqueuePackets(ScProtectedMsg['TCP_RAW_DATA'], self.m_selfAddress, self.m_peerAddress, data_to_send)
+
                         if self.m_activeProbeBw and \
                             (self.m_currentMaxSourceId == -1 or self.m_inorderAck.inorder == self.m_currentMaxSourceId) \
                                 and currentTime - max(self.m_lastProbedTime, self.m_lastSentSourceTime, self.m_lastSentRepairTime) >= ProbeInterval :
@@ -1521,7 +1603,6 @@ class pepApp :
                 (readableTcpChannelIds, pollReports, total_SendQueuePackets) = PollChannels(self.m_channels, tcpAvailableBwMax, bufferRemain, udpPollEvents, self.control_factor)
                 self.m_total_readysend_data = total_SendQueuePackets
                 self.update_control_factor()
-
                 # tcpListener catch tcp connection
                 if self.m_channels[self.m_tcpListenChid].eventmask & CH_READ :
                     self.InterceptTcpConnection()
@@ -1610,6 +1691,12 @@ if __name__ == "__main__" :
     parser.add_argument('-l', '--logging', required=False, type=str, default=None, choices=['INFO', 'WARNING', 'ERROR', 'DEBUG'], help="Save the logs, choices:INFO, WARNING, ERROR, DEBUG(default:ERROR)")
     parser.add_argument('--ipv6', action='store_true', help='use IPv6 address (default: IPv4)')
     parser.add_argument('--disableFlowId', action='store_true', default=False, help="Disable flow ID management, which is used to identify TCP connections")
+    parser.add_argument('--testModeServer', required=False, action='store_true', default=False, help="Run in test mode server")
+    parser.add_argument('--testModeClient', required=False, action='store_true', default=False, help="Run in test mode client")
+    parser.add_argument('--testBytes', required=False, default=10240, type=int, help="Total bytes to send in test mode (default: 10240 bytes)")
+    parser.add_argument('--testDuration', required=False, default=0, type=int, help="Duration to run in test mode (default: 0s for infinite)")
+    parser.add_argument('--PureconstBw', required=False, default=None, type=BandwidthParameterUnit, help="Pure constant rate mode(Mbps), without any congestion control (default: None)")
+    parser.add_argument('--fixedRepairInterval', required=False, type=int, default=None, help="Use fixed repair interval (default: dynamic interval)")
     args = parser.parse_args()
     
     logLevel = logging.ERROR if not args.logging else getattr(logging, args.logging.upper())
