@@ -214,6 +214,84 @@ class InfoQueue :
     def GetRepairQueueSize(self) :
         return len(self.repairQueue)
 
+class Sample:
+    def __init__(self,t=0.0,v=0) :
+        self.value = v
+        self.time = t
+
+class WinMinMaxFilter :
+    def __init__(self, ftype="Min", win=2) :
+        self.win = win
+        if ftype=="Min":
+            self.m_Queue = [Sample(v=float('inf')) for _ in range(3)]
+        elif ftype=="Max":
+            self.m_Queue = [Sample(v=float('-inf')) for _ in range(3)]
+        else:
+            raise TypeError("ftype only supports Min or Max")
+    
+    def GetValue(self) :
+        return self.m_Queue[0].value
+    
+    # Try not to use it
+    def Reset(self, t= 0.0,v = 0):
+        for i in range(3):
+            sample = Sample(t,v)
+            self.m_Queue[i] = sample
+        return self.m_Queue[0].value
+    
+    def subwinupdata(self, estTime, value):
+        dt = estTime - self.m_Queue[0].time
+        if dt > self.win:
+            # Passed entire window without a new val so make 2nd
+            # choice the new val & 3rd choice the new 2nd choice.
+            # we may have to iterate this since our 2nd choice
+            # may also be outside the window (we checked on entry
+            # that the third choice was in the window).
+            self.m_Queue[0] = self.m_Queue[1]
+            self.m_Queue[1] = self.m_Queue[2]
+            self.m_Queue[2] = Sample(estTime,value)
+            if estTime - self.m_Queue[0].time > self.win:
+                self.m_Queue[0] = self.m_Queue[1]
+                self.m_Queue[1] = self.m_Queue[2]
+                self.m_Queue[2] = Sample(estTime,value)
+        elif (self.m_Queue[1].time == self.m_Queue[0].time) and (dt > self.win/4):
+            # * We've passed a quarter of the window without a new val
+		    # * so take a 2nd choice from the 2nd quarter of the window.
+            self.m_Queue[1] = Sample(estTime,value)
+            self.m_Queue[2] = Sample(estTime,value)
+        elif (self.m_Queue[2].time == self.m_Queue[1].time) and (dt > self.win/2):
+            self.m_Queue[2] = Sample(estTime,value)
+
+        return self.m_Queue[0].value
+    
+    #Check if new measurement updates the 1st, 2nd or 3rd choice max. 
+    def GetMax(self, estTime, value):
+        # found new max? or  nothing left in window?
+        if (value>=self.m_Queue[0].value) or (estTime-self.m_Queue[2].time > self.win):
+            return self.Reset(estTime,value)
+        
+        if value >= self.m_Queue[1].value:
+            self.m_Queue[1] = Sample(estTime,value)
+            self.m_Queue[2] = Sample(estTime,value)
+        elif value >= self.m_Queue[2].value:
+            self.m_Queue[2] = Sample(estTime,value)
+
+        return self.subwinupdata(estTime, value)
+    
+    # Check if new measurement updates the 1st, 2nd or 3rd choice min.
+    def GetMin(self, estTime, value):
+        # found new min ? or  nothing left in window?
+        if (value<=self.m_Queue[0].value) or (estTime-self.m_Queue[2].time > self.win):
+            return self.Reset(estTime,value)
+        
+        if value <= self.m_Queue[1].value:
+            self.m_Queue[1] = Sample(estTime,value)
+            self.m_Queue[2] = Sample(estTime,value)
+        elif value <= self.m_Queue[2].value:
+            self.m_Queue[2] = Sample(estTime,value)
+
+        return self.subwinupdata(estTime, value)
+
 class BwQueue :
     def __init__(self, maxSize) :
         self.m_size = maxSize
@@ -414,6 +492,8 @@ class pepApp :
         self.m_total_readysend_data = 0
         self.b_threshold_diff = 20000
         self.control_factor = 1
+
+        self.m_rttMinFilter = WinMinMaxFilter(ftype='Min',win=2)
 
         # flow manager
         self.m_flowManager = FlowManager()
@@ -637,20 +717,21 @@ class pepApp :
                     % (self.m_enc.contents.headsid, self.m_enc.contents.tailsid, self.m_enc.contents.nextsid))
 
 
-    def RttEstimation(self, receiveTime, sendTime) :
-        if sendTime == -1 :
-            return 
+    def RttEstimation(self, receiveTime, sendTime):
+        if sendTime == -1:
+            return
         alpha = 0.9
         historyRtt = self.m_rtt
         newRtt = receiveTime - sendTime
+
+        if historyRtt == 0:
+            self.m_rtt = newRtt
+            self.m_rttMinFilter.Reset(receiveTime, newRtt)  
+        else:
+            self.m_rtt = alpha * historyRtt + (1 - alpha) * newRtt  
+            self.m_rttMinFilter.GetMin(receiveTime, newRtt) 
         
-        if historyRtt == 0 :
-            self.m_rtt    = newRtt
-            self.m_rttMin = newRtt
-        else :
-            self.m_rtt = alpha * historyRtt + (1 - alpha) * newRtt    # smoothed RTT estimation (follow standard TCP, Karn's algorithm is not needed since no retransmission is incurred)
-            self.m_rttMin = min(self.m_rttMin, newRtt)                # update minimum rtt observed (which should be close to the true propagation delay)
-    
+        self.m_rttMin = self.m_rttMinFilter.GetValue() 
 
     def BwEstimationJersy(self, numAcked) :
         # TCP Jersy's TSW algorithm
